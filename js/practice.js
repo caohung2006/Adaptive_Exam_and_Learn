@@ -170,6 +170,26 @@
     typeset(sessionCard);
   }
 
+  function openSession(d) {
+    activeAttemptId = d.attempt_id;
+    targetCount = d.target_count;
+    liveScoreEl.textContent = d.answered_count
+      ? `Đúng: ${d.correct_answers} / ${d.answered_count} câu`
+      : "Đúng: 0 câu";
+    setupCard.classList.add("hidden");
+    sessionCard.classList.remove("hidden");
+    renderQuestion(d.question, d.question_number, d.target_count, d.current_level, d.level_tier, d.fallback_used);
+  }
+
+  async function resumeSession(attemptId) {
+    try {
+      const res = await apiJson(`/api/practice/${attemptId}`);
+      openSession(res.data);
+    } catch (err) {
+      setupMsg.textContent = err.message;
+    }
+  }
+
   startBtn?.addEventListener("click", async () => {
     startBtn.disabled = true;
     setupMsg.textContent = "";
@@ -184,12 +204,7 @@
           target_count: targetCount,
         }),
       });
-      const d = res.data;
-      activeAttemptId = d.attempt_id;
-      liveScoreEl.textContent = "Đúng: 0 câu";
-      setupCard.classList.add("hidden");
-      sessionCard.classList.remove("hidden");
-      renderQuestion(d.question, d.question_number, d.target_count, d.current_level, d.level_tier, d.fallback_used);
+      openSession(res.data);
     } catch (err) {
       setupMsg.textContent = err.message;
       startBtn.disabled = false;
@@ -277,5 +292,7 @@
   lessonSel?.addEventListener("change", () => refreshProfile(false));
   topicSel?.addEventListener("change", () => refreshProfile(false));
 
-  loadSubjects();
+  loadSubjects().then(() => {
+    if (cfg.resumeAttemptId) resumeSession(cfg.resumeAttemptId);
+  });
 })();

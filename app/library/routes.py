@@ -46,6 +46,16 @@ def _attempt_deadline(attempt, assessment):
     return _ensure_utc(attempt.start_time) + timedelta(minutes=assessment.duration_minutes)
 
 
+def _attempt_continue_url(attempt, assessment):
+    """Địa chỉ để làm tiếp hoặc làm lại: phiên thích ứng dùng /practice, bài thường dùng /quiz."""
+    if assessment.description != ADAPTIVE_MARKER:
+        return url_for("library.quiz_page", id=assessment.id)
+    params = {"subject_id": assessment.subject_id}
+    if attempt.status == "in_progress":
+        params["attempt_id"] = attempt.id
+    return url_for("library.practice_page", **params)
+
+
 def _finalize_adaptive_attempt(attempt, now=None):
     """Chốt phiên luyện tập thích ứng từ chính các câu đã trả lời của phiên.
 
@@ -214,6 +224,7 @@ def practice_page():
         initial_subject_id=request.args.get("subject_id", ""),
         initial_lesson_id=request.args.get("lesson_id", ""),
         initial_topic=request.args.get("topic", ""),
+        resume_attempt_id=request.args.get("attempt_id", type=int),
     )
 
 
@@ -625,7 +636,7 @@ def quiz_results():
         if utcnow() >= deadline:
             _grade_and_finalize_attempt(attempt, assessment, now=deadline)
         elif attempt.user_id == g.current_user.id:
-            return redirect(url_for("library.quiz_page", id=attempt.assessment_id))
+            return redirect(_attempt_continue_url(attempt, assessment))
 
     answers = db.session.scalars(
         select(AttemptAnswer)
@@ -1006,6 +1017,81 @@ def start_adaptive_practice():
     )
 
 
+def _practice_meta(attempt, assessment):
+    meta = session.get(f"adaptive_{attempt.id}")
+    if isinstance(meta, dict):
+        return meta
+    est = estimate_user_level(attempt.user_id, assessment.subject_id)
+    return {
+        "subject_id": assessment.subject_id,
+        "lesson_id": None,
+        "topic": None,
+        "target_count": 10,
+        "current_level": est["level"],
+    }
+
+
+@library_bp.get("/api/practice/<int:attempt_id>")
+@login_required
+def resume_adaptive_practice(attempt_id):
+    """Trả lại câu đang chờ của phiên đang dở để học viên làm tiếp, không tạo phiên mới."""
+    try:
+        Attempt = get_model("Attempt")
+        Assessment = get_model("Assessment")
+        AttemptAnswer = get_model("AttemptAnswer")
+        Question = get_model("Question")
+    except RuntimeError as exc:
+        return error_response(str(exc), status=503)
+
+    attempt = db.session.get(Attempt, attempt_id)
+    if attempt is None or attempt.user_id != g.current_user.id:
+        return error_response("Không tìm thấy phiên luyện tập.", status=404)
+
+    assessment = db.session.get(Assessment, attempt.assessment_id)
+    if assessment is None or assessment.description != ADAPTIVE_MARKER:
+        return error_response("Phiên này không phải chế độ luyện tập thích ứng.", status=400)
+
+    if attempt.status == "in_progress":
+        deadline = _attempt_deadline(attempt, assessment)
+        if utcnow() >= deadline:
+            _finalize_adaptive_attempt(attempt, now=deadline)
+    if attempt.status != "in_progress":
+        return error_response(
+            "Phiên luyện tập đã kết thúc. Bạn có thể bắt đầu phiên mới.",
+            status=409,
+            data={"results_url": url_for("library.quiz_results", attempt_id=attempt.id)},
+        )
+
+    answers = db.session.scalars(
+        select(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)
+    ).all()
+    pending = next((a for a in answers if a.is_correct is None), None)
+    if pending is None:
+        return error_response("Phiên luyện tập không còn câu đang chờ.", status=409)
+    question = db.session.scalar(
+        select(Question)
+        .options(selectinload(Question.options))
+        .where(Question.id == pending.question_id)
+    )
+
+    meta = _practice_meta(attempt, assessment)
+    level = float(meta.get("current_level", 5.0))
+    answered_count = len(answers) - 1
+    return success_response(
+        {
+            "attempt_id": attempt.id,
+            "target_count": int(meta.get("target_count", 10)),
+            "question_number": answered_count + 1,
+            "answered_count": answered_count,
+            "correct_answers": attempt.correct_answers or 0,
+            "current_level": level,
+            "level_tier": level_tier_label(level),
+            "fallback_used": abs(float(question.difficulty) - level) > 1.5,
+            "question": _serialize_practice_question(question),
+        }
+    )
+
+
 @library_bp.post("/api/practice/<int:attempt_id>/answer")
 @login_required
 def answer_adaptive_question(attempt_id):
@@ -1069,16 +1155,7 @@ def answer_adaptive_question(attempt_id):
     db.session.flush()
 
     meta_key = f"adaptive_{attempt.id}"
-    meta = session.get(meta_key)
-    if not isinstance(meta, dict):
-        est = estimate_user_level(g.current_user.id, assessment.subject_id)
-        meta = {
-            "subject_id": assessment.subject_id,
-            "lesson_id": None,
-            "topic": None,
-            "target_count": 10,
-            "current_level": est["level"],
-        }
+    meta = _practice_meta(attempt, assessment)
 
     prev_level = float(meta.get("current_level", 5.0))
     new_level = update_adaptive_level(prev_level, float(question.difficulty), is_correct)
@@ -1345,7 +1422,7 @@ def list_my_attempts():
                     "duration_seconds": duration_seconds,
                     "remaining_seconds": remaining_seconds,
                     "results_url": url_for("library.quiz_results", attempt_id=att.id),
-                    "quiz_url": url_for("library.quiz_page", id=assess.id),
+                    "quiz_url": _attempt_continue_url(att, assess),
                 }
             )
     except ValueError as exc:

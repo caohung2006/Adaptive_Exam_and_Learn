@@ -319,7 +319,8 @@
     window.practiceConfig = {
       initialSubjectId: {{ initial_subject_id|tojson }},
       initialLessonId: {{ initial_lesson_id|tojson }},
-      initialTopic: {{ initial_topic|tojson }}
+      initialTopic: {{ initial_topic|tojson }},
+      resumeAttemptId: {{ resume_attempt_id|tojson }}
     };
   </script>
   <script src="{{ url_for('static', filename='js/practice.js') }}" defer></script>
